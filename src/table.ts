@@ -12,10 +12,10 @@ import { type Accessor, untrack, useMemo, useSignal } from "@shadow-js/core";
 import {
   compareCaseless,
   compareCodes,
-  compareValues,
   filterByName,
-  includesString,
+  includesText,
   isUnordered,
+  orderClass,
 } from "./internal/functions";
 import {
   type CoreRows,
@@ -95,6 +95,18 @@ const OWNED_COLUMN =
 
 /** Something both a column and a row can be asked for by id. */
 type Lookup<TData> = Map<string, Column<TData>>;
+
+/** What a cell sorts by. */
+interface SortKey {
+  readonly kind: number;
+  readonly by: string | number | bigint;
+}
+
+/** A row with the sort keys worked out so far, by position in the sorting. */
+interface KeyedRow<TData> {
+  readonly row: Row<TData>;
+  readonly keys: SortKey[];
+}
 
 /** The members that the state slices add to the table: the core literal leaves them out. */
 type CoreSliceMember =
@@ -417,7 +429,7 @@ export function createTable<TData>(options: TableOptions<TData>): Table<TData> {
     for (const level of queue) {
       level.items.forEach((original, index) => {
         const id = rowIdOf(original, index, level.parent);
-        const children = options.getSubRows?.(original, index) ?? [];
+        const children = options.getSubRows?.(original, index) ?? NO_ROWS;
         const row = makeRow({
           id,
           index,
@@ -461,8 +473,9 @@ export function createTable<TData>(options: TableOptions<TData>): Table<TData> {
 
   /** One row object: values, cells, selection and expansion, bound to this table. */
   function makeRow(init: RowInit<TData>): Row<TData> {
-    const valueCache = new Map<string, unknown>();
-    const cellCache = new Map<string, Cell<TData>>();
+    // Made on first use: a table holds every row, and shows cells of few.
+    let values: Map<string, unknown> | undefined;
+    let cells: Map<string, Cell<TData>> | undefined;
     const row: Row<TData> = {
       id: init.id,
       index: init.index,
@@ -474,12 +487,14 @@ export function createTable<TData>(options: TableOptions<TData>): Table<TData> {
       groupingColumnId: init.groupingColumnId,
       groupingValue: init.groupingValue,
       getValue<TValue = unknown>(columnId: string): TValue {
-        if (valueCache.has(columnId)) return valueCache.get(columnId) as TValue;
+        const known = values?.get(columnId);
+        if (known !== undefined || values?.has(columnId) === true) return known as TValue;
         // The accessor of the column, or for a grouped row what the grouping gives.
         const value = row.isGrouped
           ? hooks.groupValue(row, columnId)
           : columnOf(columnId)?.accessorFn?.(row.original, row.index);
-        valueCache.set(columnId, value);
+        values ??= new Map();
+        values.set(columnId, value);
         return value as TValue;
       },
       getGroupingValue(columnId: string): unknown {
@@ -541,7 +556,7 @@ export function createTable<TData>(options: TableOptions<TData>): Table<TData> {
 
     /** The cell of one column, created once per row. */
     function cellFor(column: Column<TData>): Cell<TData> {
-      const known = cellCache.get(column.id);
+      const known = cells?.get(column.id);
       if (known !== undefined) return known;
       const getValue = (): unknown => row.getValue(column.id);
       const cell: Cell<TData> = {
@@ -554,7 +569,8 @@ export function createTable<TData>(options: TableOptions<TData>): Table<TData> {
           return { table: complete, column, row, cell, getValue, renderValue: getValue };
         },
       };
-      cellCache.set(column.id, cell);
+      cells ??= new Map();
+      cells.set(column.id, cell);
       return cell;
     }
     return row;
@@ -565,15 +581,15 @@ export function createTable<TData>(options: TableOptions<TData>): Table<TData> {
   // ---------------------------------------------------------------------------------------------
   const filterOf = (
     column: Column<TData>,
-  ): ((row: Row<TData>, value: unknown) => boolean) | undefined => {
+    value: unknown,
+  ): ((row: Row<TData>) => boolean) | undefined => {
     const fn = column.columnDef.filterFn;
     if (typeof fn === "function") {
       const custom = fn as FilterFn<TData>;
-      return (row, value) => custom(row, column.id, value);
+      return (row) => custom(row, column.id, value);
     }
-    const named = filterByName(fn ?? "auto", hooks.fold);
-    if (named === undefined) return undefined;
-    return (row, value) => named(row.getValue(column.id), value);
+    const named = filterByName(fn ?? "auto", value, hooks.fold);
+    return named === undefined ? undefined : (row) => named(row.getValue(column.id));
   };
 
   const isFilterActive = (value: unknown): boolean =>
@@ -583,41 +599,24 @@ export function createTable<TData>(options: TableOptions<TData>): Table<TData> {
     !(Array.isArray(value) && value.length === 0);
 
   /** The tests of one filter pass, built once per pass: every active column filter and the global one. */
-  interface FilterPlan<TData> {
-    readonly columns: readonly ((row: Row<TData>) => boolean)[];
-    readonly globalActive: boolean;
-    readonly global: unknown;
-    readonly globalIds: readonly string[];
-  }
-
-  /** The plan for the state, leaving out the column filter `skip` (a column's own filter, for facets). */
-  const planFor = (skip: string | undefined): FilterPlan<TData> => {
-    const columns: ((row: Row<TData>) => boolean)[] = [];
+  const testsFor = (skip: string | undefined): ((row: Row<TData>) => boolean)[] => {
+    const tests: ((row: Row<TData>) => boolean)[] = [];
     for (const entry of filtersSlice.current()) {
       if (entry.id === skip || !isFilterActive(entry.value)) continue;
       const column = columnOf(entry.id);
       if (column === undefined) continue;
-      const fn = filterOf(column);
-      if (fn !== undefined) columns.push((row) => fn(row, entry.value));
+      const fn = filterOf(column, entry.value);
+      if (fn !== undefined) tests.push(fn);
     }
     const global = globalSlice.current();
-    return {
-      columns,
-      globalActive: isFilterActive(global),
-      global,
-      globalIds: leafColumns
-        .filter((column) => column.columnDef.enableGlobalFilter !== false)
-        .map((column) => column.id),
-    };
-  };
-
-  /** Whether a row passes every test of a plan: all column filters, and any column for the global one. */
-  const passesPlan = (row: Row<TData>, plan: FilterPlan<TData>): boolean => {
-    return (
-      plan.columns.every((test) => test(row)) &&
-      (!plan.globalActive ||
-        plan.globalIds.some((id) => includesString(row.getValue(id), plan.global, hooks.fold)))
-    );
+    if (isFilterActive(global)) {
+      const includes = includesText(global, hooks.fold);
+      const searched = leafColumns.filter(
+        (column) => column.columnDef.enableGlobalFilter !== false,
+      );
+      tests.push((row) => searched.some((column) => includes(row.getValue(column.id))));
+    }
+    return tests;
   };
 
   /**
@@ -626,7 +625,7 @@ export function createTable<TData>(options: TableOptions<TData>): Table<TData> {
    * `skip` leaves one column's filter out (its facets).
    */
   const keepFor = (skip: string | undefined): Set<string> => {
-    const plan = planFor(skip);
+    const tests = testsFor(skip);
     const kept = new Set<string>();
     const order: Row<TData>[] = [];
     walk(coreTree().roots, subRowsOf, (row) => {
@@ -634,7 +633,7 @@ export function createTable<TData>(options: TableOptions<TData>): Table<TData> {
     });
     // Children first: the reverse of the parents-first order.
     for (const row of order.reverse())
-      if (row.subRows.some((child) => kept.has(child.id)) || passesPlan(row, plan))
+      if (row.subRows.some((child) => kept.has(child.id)) || tests.every((test) => test(row)))
         kept.add(row.id);
     return kept;
   };
@@ -678,51 +677,69 @@ export function createTable<TData>(options: TableOptions<TData>): Table<TData> {
   // ---------------------------------------------------------------------------------------------
   // Sorting
   // ---------------------------------------------------------------------------------------------
-  const comparatorOf = (
+  const sorterOf = (
     entries: readonly SortingEntry[],
-  ): ((a: Row<TData>, b: Row<TData>) => number) | undefined => {
+  ): ((rows: readonly Row<TData>[]) => Row<TData>[]) | undefined => {
     const parts = entries.flatMap((entry) => {
       const column = columnOf(entry.id);
       if (column === undefined || column.columnDef.enableSorting === false) return [];
-      return [{ id: column.id, desc: entry.desc, custom: column.columnDef.sortingFn }];
+      const custom = column.columnDef.sortingFn;
+      const collate = hooks.collate(custom === "basic");
+      return [{ id: column.id, desc: entry.desc, custom, collate }];
     });
     if (parts.length === 0) return undefined;
-    return (a, b) => {
-      for (const { id, desc, custom } of parts) {
-        let result: number;
-        if (typeof custom === "function") result = custom(a, b, id);
-        else {
-          const va = a.getValue(id);
-          const vb = b.getValue(id);
-          const missing = isUnordered(va);
-          if (missing || isUnordered(vb)) {
-            // Missing values, NaN and invalid dates go last whatever the direction.
-            if (missing && isUnordered(vb)) continue;
-            return missing ? 1 : -1;
-          }
-          result = compareValues(va, vb, hooks.collate(custom === "basic"));
-        }
-        if (result !== 0) return desc ? -result : result;
+    // What a value sorts by, worked out once per row and not once per comparison: `kind` puts numbers before dates
+    // before text, and missing values, NaN and invalid dates (3) last whatever the direction.
+    const keyOf = (row: Row<TData>, { id, collate }: (typeof parts)[number]): SortKey => {
+      const value = row.getValue(id);
+      const kind = isUnordered(value) ? 3 : orderClass(value);
+      if (kind === 1) return { kind, by: (value as Date).getTime() };
+      if (kind !== 2) return { kind, by: value as number | bigint };
+      const text = String(value);
+      return { kind, by: collate === compareCaseless ? text.toLowerCase() : text };
+    };
+    /** Orders two rows by the column at one position of the sorting. */
+    const compare = (a: KeyedRow<TData>, b: KeyedRow<TData>, at: number): number => {
+      const part = parts[at] as (typeof parts)[number];
+      const { custom, collate, desc } = part;
+      let result = 0;
+      if (typeof custom === "function") result = custom(a.row, b.row, part.id);
+      else {
+        // Made when a comparison gets this far: a second column is only read for the rows that tie on the first.
+        a.keys[at] ??= keyOf(a.row, part);
+        b.keys[at] ??= keyOf(b.row, part);
+        const left = a.keys[at] as SortKey;
+        const right = b.keys[at] as SortKey;
+        if (left.kind !== right.kind) {
+          result = left.kind - right.kind;
+          if (left.kind === 3 || right.kind === 3) return result;
+        } else if (left.kind === 2 && collate !== compareCaseless) {
+          result = collate(left.by as string, right.by as string);
+        } else if (left.kind !== 3) result = compareCodes(left.by, right.by);
       }
-      return 0;
+      return desc ? -result : result;
+    };
+    return (rows) => {
+      const keyed = rows.map((row): KeyedRow<TData> => ({ row, keys: [] }));
+      keyed.sort((a, b) => {
+        let result = 0;
+        for (let at = 0; at < parts.length && result === 0; at += 1) result = compare(a, b, at);
+        return result;
+      });
+      return keyed.map((entry) => entry.row);
     };
   };
 
-  /**
-   * The grouped tree sorted at every depth: the roots, and the children of each row, in order. The
-   * sort is stable, so rows that compare equal keep their order.
-   */
   const sortedView = lazy(
     (): View<TData> => {
       const grouped = groupedView();
-      const compare =
-        options.manualSorting === true ? undefined : comparatorOf(sortingSlice.current());
-      if (compare === undefined) return grouped;
+      const sorted = options.manualSorting === true ? undefined : sorterOf(sortingSlice.current());
+      if (sorted === undefined) return grouped;
       const children = new Map<string, readonly Row<TData>[]>();
-      const roots = [...grouped.roots].sort(compare);
+      const roots = sorted(grouped.roots);
       walk(roots, grouped.childrenOf, (row) => {
         const kids = grouped.childrenOf(row);
-        if (kids.length > 0) children.set(row.id, [...kids].sort(compare));
+        if (kids.length > 0) children.set(row.id, sorted(kids));
       });
       return { roots, childrenOf: (row) => children.get(row.id) ?? NO_ROWS };
     },

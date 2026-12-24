@@ -18,44 +18,20 @@ export function isMissing(value: unknown): boolean {
 }
 
 /**
- * The `includesString` filter: the value's text contains the filter's text, ignoring case. A value
- * that is not text is compared by its `String` form (`""` for `undefined` and `null`); a filter that
- * is not a string or a number passes every value.
- * @param value The cell value.
+ * Makes the test "the text of a value contains the filter", ignoring case. The filter is folded once, not per value; one
+ * that is neither text nor a number matches everything.
  * @param filter The filter value.
- * @param fold How case is folded: `toLowerCase`, or the language's rules (`locale` feature).
- * @returns Whether the value passes.
+ * @param fold How case is folded.
+ * @returns The predicate.
  * @internal
  */
-export function includesString(
-  value: unknown,
+export function includesText(
   filter: unknown,
   fold: (text: string) => string,
-): boolean {
-  if (typeof filter !== "string" && typeof filter !== "number") return true;
-  return fold(String(value ?? "")).includes(fold(String(filter)));
-}
-
-/**
- * The `equals` filter: strict equality (`===`).
- * @param value The cell value.
- * @param filter The filter value.
- * @returns Whether the value passes.
- * @internal
- */
-export function equalsValue(value: unknown, filter: unknown): boolean {
-  return value === filter;
-}
-
-/**
- * The `arrIncludes` filter: the value is an array that contains the filter value.
- * @param value The cell value.
- * @param filter The filter value.
- * @returns Whether the value passes; `false` for a value that is not an array.
- * @internal
- */
-export function arrayIncludes(value: unknown, filter: unknown): boolean {
-  return Array.isArray(value) && value.includes(filter);
+): (value: unknown) => boolean {
+  if (typeof filter !== "string" && typeof filter !== "number") return () => true;
+  const wanted = fold(String(filter));
+  return (value) => fold(String(value ?? "")).includes(wanted);
 }
 
 /**
@@ -76,29 +52,31 @@ export function inNumberRange(value: unknown, filter: unknown): boolean {
 }
 
 /**
- * The filter a name stands for: `auto` is `includesString` for a string value and `equals` otherwise.
+ * The test a name and a filter value stand for: `auto` is `includesString` for a string value and `equals` otherwise.
  * @param name The built-in filter name.
+ * @param filter The filter value.
+ * @param fold How case is folded.
  * @returns The predicate, or `undefined` for an unknown name.
  * @internal
  */
 export function filterByName(
   name: FilterFnName,
+  filter: unknown,
   fold: (text: string) => string,
-): ((value: unknown, filter: unknown) => boolean) | undefined {
+): ((value: unknown) => boolean) | undefined {
   switch (name) {
     case "includesString":
-      return (value, filter) => includesString(value, filter, fold);
+      return includesText(filter, fold);
     case "equals":
-      return equalsValue;
+      return (value) => value === filter;
     case "arrIncludes":
-      return arrayIncludes;
+      return (value) => Array.isArray(value) && value.includes(filter);
     case "inNumberRange":
-      return inNumberRange;
-    case "auto":
-      return (value, filter) =>
-        typeof value === "string"
-          ? includesString(value, filter, fold)
-          : equalsValue(value, filter);
+      return (value) => inNumberRange(value, filter);
+    case "auto": {
+      const includes = includesText(filter, fold);
+      return (value) => (typeof value === "string" ? includes(value) : value === filter);
+    }
     default:
       return undefined;
   }
@@ -140,36 +118,9 @@ export function isUnordered(value: unknown): boolean {
 }
 
 /** 0 for numbers and bigints, 1 for dates, 2 for everything else (compared as text). */
-function orderClass(value: unknown): number {
+export function orderClass(value: unknown): number {
   if (typeof value === "number" || typeof value === "bigint") return 0;
   return value instanceof Date ? 1 : 2;
-}
-
-/**
- * Compares two values for sorting: two numbers (or bigints) by value, two `Date`s by time, anything
- * else by its `String` form with `compareText`. Values of different kinds are ordered by kind
- * (numbers, then dates, then text), so a column that mixes them still has one consistent order
- * (comparing a number with text by its text would make the order cyclic). Unordered values (see
- * {@link isUnordered}) are handled by the caller.
- * @param a The first value.
- * @param b The second value.
- * @param compareText How text is ordered: `compareCaseless` and `compareCodes` for the built-in sorts, or the
- *   language's collation (`locale` feature).
- * @returns Negative when `a` comes first, positive when `b` does, 0 when they are equal.
- * @internal
- */
-export function compareValues(
-  a: unknown,
-  b: unknown,
-  compareText: (left: string, right: string) => number,
-): number {
-  const kind = orderClass(a);
-  const other = orderClass(b);
-  if (kind !== other) return kind - other;
-  if (kind === 2) return compareText(String(a), String(b));
-  return kind === 0
-    ? compareCodes(a as number | bigint, b as number | bigint)
-    : compareCodes((a as Date).getTime(), (b as Date).getTime());
 }
 
 /**
